@@ -12,7 +12,8 @@ const rtcConfig = {
     iceServers: [
         { urls: 'stun:stun.l.google.com:19302' },
         { urls: 'stun:stun1.l.google.com:19302' }
-    ]
+    ],
+    iceCandidatePoolSize: 10
 };
 
 joinBtn.addEventListener('click', async () => {
@@ -21,13 +22,19 @@ joinBtn.addEventListener('click', async () => {
 
     try {
         // Reduced video constraints for lower latency
+        // Using ideal constraints but allowing browser to go lower
         localStream = await navigator.mediaDevices.getUserMedia({ 
             video: {
-                width: { ideal: 640 },
-                height: { ideal: 480 },
-                frameRate: { ideal: 20, max: 30 }
+                width: { ideal: 320 },
+                height: { ideal: 240 },
+                frameRate: { ideal: 30, max: 60 }, // Higher framerate can sometimes reduce input lag
+                facingMode: 'user'
             },
-            audio: true 
+            audio: {
+                echoCancellation: false, // Disabling processing can reduce latency
+                noiseSuppression: false,
+                autoGainControl: false
+            }
         });
         
         joinScreen.style.display = 'none';
@@ -35,7 +42,7 @@ joinBtn.addEventListener('click', async () => {
         
         // Show my video
         const myVideo = document.createElement('video');
-        myVideo.muted = true; // Mute my own video
+        myVideo.muted = true; 
         addVideoStream(myVideo, localStream, 'local-video', true);
 
         // Join room
@@ -52,7 +59,6 @@ joinBtn.addEventListener('click', async () => {
 
 socket.on('user-connected', (userId) => {
     console.log("User connected: " + userId);
-    // Initiate call to the new user
     connectToNewUser(userId, localStream);
 });
 
@@ -66,7 +72,6 @@ socket.on('user-disconnected', (userId) => {
 });
 
 socket.on('offer', async (payload) => {
-    // payload: { target, caller, sdp }
     console.log("Received offer from: " + payload.caller);
     const pc = createPeerConnection(payload.caller);
     peers[payload.caller] = pc;
@@ -83,7 +88,6 @@ socket.on('offer', async (payload) => {
 });
 
 socket.on('answer', async (payload) => {
-    // payload: { target, caller, sdp }
     console.log("Received answer from: " + payload.caller);
     const pc = peers[payload.caller];
     if (pc) {
@@ -92,9 +96,7 @@ socket.on('answer', async (payload) => {
 });
 
 socket.on('ice-candidate', async (payload) => {
-    // payload: { target, caller, candidate }
     const pc = peers[payload.caller];
-    
     if (pc && payload.candidate) {
         try {
             await pc.addIceCandidate(new RTCIceCandidate(payload.candidate));
@@ -108,27 +110,35 @@ socket.on('ice-candidate', async (payload) => {
 function createPeerConnection(targetUserId) {
     const pc = new RTCPeerConnection(rtcConfig);
 
-    // Add local tracks
     localStream.getTracks().forEach(track => pc.addTrack(track, localStream));
 
-    // Handle ICE candidates
     pc.onicecandidate = event => {
         if (event.candidate) {
             socket.emit('ice-candidate', {
                 target: targetUserId,
-                caller: socket.id, // Add caller ID so receiver knows who it is
+                caller: socket.id,
                 candidate: event.candidate
             });
         }
     };
 
-    // Handle remote stream
     pc.ontrack = event => {
         const existingWrapper = document.getElementById(targetUserId);
-        if (existingWrapper) return; // Already have video for this user?
+        if (existingWrapper) return; 
+
+        // Extreme Low Latency: Set playoutDelayHint to 0
+        // This tells the browser to buffer as little as possible
+        const receiver = pc.getReceivers().find(r => r.track.id === event.track.id);
+        if (receiver && receiver.playoutDelayHint !== undefined) {
+            receiver.playoutDelayHint = 0;
+            console.log("Set playoutDelayHint to 0 for low latency");
+        }
 
         const video = document.createElement('video');
-        // video.id = targetUserId; // ID is now on the wrapper
+        // Ensure video plays inline and immediately
+        video.playsInline = true;
+        video.autoplay = true; 
+        
         const { statsDiv } = addVideoStream(video, event.streams[0], targetUserId);
         
         startStatsLoop(pc, statsDiv);
@@ -158,13 +168,14 @@ function addVideoStream(video, stream, userId = null, isLocal = false) {
     
     const statsDiv = document.createElement('div');
     statsDiv.className = 'latency-display';
-    statsDiv.innerText = 'Ping: - ms';
+    // Initial content
+    statsDiv.innerHTML = 'Ping: - ms<br>Proc: - ms'; 
     if (isLocal) statsDiv.style.display = 'none';
     wrapper.appendChild(statsDiv);
 
     video.srcObject = stream;
     video.addEventListener('loadedmetadata', () => {
-        video.play();
+        video.play().catch(e => console.error("Auto-play failed", e));
     });
     wrapper.appendChild(video);
     videoGrid.append(wrapper);
@@ -173,6 +184,14 @@ function addVideoStream(video, stream, userId = null, isLocal = false) {
 }
 
 function startStatsLoop(pc, statsDiv) {
+    let prevStats = {
+        jitterBufferDelay: 0,
+        jitterBufferEmittedCount: 0,
+        totalDecodeTime: 0,
+        framesDecoded: 0,
+        timestamp: 0
+    };
+
     const loopId = setInterval(async () => {
         if (pc.connectionState === 'closed' || pc.connectionState === 'failed') {
             clearInterval(loopId);
@@ -181,15 +200,62 @@ function startStatsLoop(pc, statsDiv) {
         try {
             const stats = await pc.getStats();
             let rtt = null;
+            let videoStats = null;
+
             stats.forEach(report => {
                 if (report.type === 'candidate-pair' && report.state === 'succeeded') {
                     rtt = report.currentRoundTripTime;
                 }
+                if (report.type === 'inbound-rtp' && report.kind === 'video') {
+                    videoStats = report;
+                }
             });
             
+            let displayText = '';
+
+            // 1. Network RTT
             if (rtt !== null) {
-                statsDiv.innerText = `Ping: ${Math.round(rtt * 1000)} ms`;
+                displayText += `Ping: ${Math.round(rtt * 1000)} ms`;
+            } else {
+                displayText += `Ping: - ms`;
             }
+
+            // 2. Processing Latency (Jitter + Decode)
+            if (videoStats) {
+                // Calculate deltas to get instantaneous average over the last second
+                const jitterDelta = (videoStats.jitterBufferDelay || 0) - prevStats.jitterBufferDelay;
+                const countDelta = (videoStats.jitterBufferEmittedCount || 0) - prevStats.jitterBufferEmittedCount;
+                
+                const decodeTimeDelta = (videoStats.totalDecodeTime || 0) - prevStats.totalDecodeTime;
+                const framesDecodedDelta = (videoStats.framesDecoded || 0) - prevStats.framesDecoded;
+
+                let avgJitterMs = 0;
+                if (countDelta > 0) {
+                    avgJitterMs = (jitterDelta / countDelta) * 1000;
+                }
+
+                let avgDecodeMs = 0;
+                if (framesDecodedDelta > 0) {
+                    avgDecodeMs = (decodeTimeDelta / framesDecodedDelta) * 1000;
+                }
+
+                const totalProcMs = avgJitterMs + avgDecodeMs;
+                displayText += `<br>Proc: ${Math.round(totalProcMs)} ms`;
+
+                // Update prev stats
+                prevStats = {
+                    jitterBufferDelay: videoStats.jitterBufferDelay || 0,
+                    jitterBufferEmittedCount: videoStats.jitterBufferEmittedCount || 0,
+                    totalDecodeTime: videoStats.totalDecodeTime || 0,
+                    framesDecoded: videoStats.framesDecoded || 0,
+                    timestamp: videoStats.timestamp
+                };
+            } else {
+                displayText += `<br>Proc: - ms`;
+            }
+
+            statsDiv.innerHTML = displayText;
+
         } catch (e) {
             console.error("Error getting stats:", e);
         }

@@ -22,20 +22,27 @@ joinBtn.addEventListener('click', async () => {
 
     try {
         // Reduced video constraints for lower latency
-        // Using ideal constraints but allowing browser to go lower
         localStream = await navigator.mediaDevices.getUserMedia({ 
             video: {
                 width: { ideal: 320 },
                 height: { ideal: 240 },
-                frameRate: { ideal: 30, max: 60 }, // Higher framerate can sometimes reduce input lag
+                frameRate: { ideal: 30, max: 30 },
                 facingMode: 'user'
             },
             audio: {
-                echoCancellation: false, // Disabling processing can reduce latency
+                echoCancellation: false,
                 noiseSuppression: false,
-                autoGainControl: false
+                autoGainControl: false,
+                latency: 0 // Attempt to request low latency audio
             }
         });
+
+        // Optimization: Content Hint
+        // 'motion' optimizes for fluidity (latency) over detail
+        const videoTrack = localStream.getVideoTracks()[0];
+        if (videoTrack) {
+            videoTrack.contentHint = 'motion';
+        }
         
         joinScreen.style.display = 'none';
         videoGrid.style.display = 'grid';
@@ -77,7 +84,11 @@ socket.on('offer', async (payload) => {
     peers[payload.caller] = pc;
 
     await pc.setRemoteDescription(new RTCSessionDescription(payload.sdp));
+    
     const answer = await pc.createAnswer();
+    // Optimize SDP for latency
+    answer.sdp = optimizeSdp(answer.sdp);
+    
     await pc.setLocalDescription(answer);
 
     socket.emit('answer', {
@@ -127,7 +138,6 @@ function createPeerConnection(targetUserId) {
         if (existingWrapper) return; 
 
         // Extreme Low Latency: Set playoutDelayHint to 0
-        // This tells the browser to buffer as little as possible
         const receiver = pc.getReceivers().find(r => r.track.id === event.track.id);
         if (receiver && receiver.playoutDelayHint !== undefined) {
             receiver.playoutDelayHint = 0;
@@ -135,7 +145,6 @@ function createPeerConnection(targetUserId) {
         }
 
         const video = document.createElement('video');
-        // Ensure video plays inline and immediately
         video.playsInline = true;
         video.autoplay = true; 
         
@@ -152,6 +161,9 @@ async function connectToNewUser(userId, stream) {
     peers[userId] = pc;
 
     const offer = await pc.createOffer();
+    // Optimize SDP for latency
+    offer.sdp = optimizeSdp(offer.sdp);
+    
     await pc.setLocalDescription(offer);
 
     socket.emit('offer', {
@@ -159,6 +171,30 @@ async function connectToNewUser(userId, stream) {
         caller: socket.id,
         sdp: offer
     });
+}
+
+function optimizeSdp(sdp) {
+    let newSdp = sdp;
+
+    // 1. Audio: Reduce packet size to 10ms (Default 20ms)
+    // This reduces the buffering delay at the encoder level
+    if (newSdp.includes("a=rtpmap:111 opus/48000/2")) {
+        // Check if fmtp line exists for Opus (111)
+        if (newSdp.includes("a=fmtp:111")) {
+             newSdp = newSdp.replace(/a=fmtp:111 (.*)/, "a=fmtp:111 $1;ptime=10;minptime=10");
+        } else {
+             // If no fmtp line, add it
+             newSdp = newSdp.replace(/(a=rtpmap:111 opus\/48000\/2\r\n)/, "$1a=fmtp:111 ptime=10;minptime=10\r\n");
+        }
+    }
+
+    // 2. Video: Limit Bandwidth (AS = Application Specific, in kbps)
+    // Removed strict bandwidth limit to prevent sender-side buffering
+    // if (!newSdp.includes("b=AS:")) {
+    //    newSdp = newSdp.replace(/(m=video [^\r\n]+\r\n)/, "$1b=AS:500\r\n");
+    // }
+
+    return newSdp;
 }
 
 function addVideoStream(video, stream, userId = null, isLocal = false) {
@@ -191,6 +227,11 @@ function startStatsLoop(pc, statsDiv) {
         framesDecoded: 0,
         timestamp: 0
     };
+    
+    let highLatencyCount = 0; // Track consecutive high latency readings
+
+    const wrapper = statsDiv.parentElement;
+    const video = wrapper.querySelector('video');
 
     const loopId = setInterval(async () => {
         if (pc.connectionState === 'closed' || pc.connectionState === 'failed') {
@@ -240,7 +281,80 @@ function startStatsLoop(pc, statsDiv) {
                 }
 
                 const totalProcMs = avgJitterMs + avgDecodeMs;
-                displayText += `<br>Proc: ${Math.round(totalProcMs)} ms`;
+                // Split metrics for better diagnostics
+                displayText += `<br>Jit: ${Math.round(avgJitterMs)} Dec: ${Math.round(avgDecodeMs)}`;
+
+                // --- Adaptive Playback Rate Control (Smart Catch-up) ---
+                if (video && !video.paused) {
+                    const TARGET_JIT = 20; // ms - Good network jitter target
+                    const HIGH_JIT = 60;   // ms - Starting to bloat
+                    const MAX_DEC = 25;    // ms - If decode takes longer than this, phone is struggling
+                    
+                    // Logic: Only speed up if the device can handle the decoding speed
+                    // If Decode time is high, speeding up will only cause more Jitter Buffer accumulation
+                    
+                    const canSpeedUp = avgDecodeMs < MAX_DEC;
+
+                    if (!canSpeedUp && avgJitterMs > HIGH_JIT) {
+                         // Device is overloaded. Speeding up won't help.
+                         displayText += ` <span style="color:red">CPU!</span>`;
+                         // Fallback: If we are stuck with high jitter and slow decode, 
+                         // we might just have to accept it or try a mild reset.
+                         if (video.playbackRate !== 1.0) video.playbackRate = 1.0;
+                    } 
+                    else {
+                        // Healthy Decode time, safe to speed up
+                        if (avgJitterMs > 150) {
+                            if (video.playbackRate !== 15) {
+                                console.log(`Jit high (${Math.round(avgJitterMs)}ms), boosting to 1.5x`);
+                                video.playbackRate = 15;
+                            }
+                            displayText += ` <span style="color:orange">>></span>`;
+                        } else if (avgJitterMs > HIGH_JIT) {
+                            if (video.playbackRate !== 12) {
+                                console.log(`Jit elevated (${Math.round(avgJitterMs)}ms), boosting to 1.2x`);
+                                video.playbackRate = 12;
+                            }
+                            displayText += ` <span style="color:yellow">></span>`;
+                        } else if (avgJitterMs > TARGET_JIT) {
+                             if (video.playbackRate !== 1.5) {
+                                video.playbackRate = 1.5; // Gentle catch-up
+                            }
+                        } else {
+                            if (video.playbackRate !== 1.0) {
+                                video.playbackRate = 1.0;
+                            }
+                        }
+                    }
+
+                    // Reset Logic (Nuclear) - Only if things are really broken
+                    // If total latency is > 500ms for 3 seconds
+                    if (totalProcMs > 500) {
+                        highLatencyCount++;
+                    } else {
+                        highLatencyCount = 0;
+                    }
+
+                    if (highLatencyCount >= 3) {
+                         console.log("Latency CRITICAL, performing HARD RESET");
+                         video.pause();
+                         setTimeout(() => {
+                            video.play().catch(e => console.error("Resume failed", e));
+                         }, 50);
+                         highLatencyCount = 0;
+                         displayText += ` <span style="color:red; font-weight:bold">RST</span>`;
+                         video.playbackRate = 1.0;
+                    } 
+
+                    // Force playoutDelayHint
+                    if (avgJitterMs > TARGET_JIT) {
+                         const receiver = pc.getReceivers().find(r => r.track && r.track.kind === 'video');
+                         if (receiver && receiver.playoutDelayHint !== 0) {
+                             receiver.playoutDelayHint = 0;
+                         }
+                    }
+                }
+                // ---------------------------------------------------------
 
                 // Update prev stats
                 prevStats = {
@@ -251,7 +365,7 @@ function startStatsLoop(pc, statsDiv) {
                     timestamp: videoStats.timestamp
                 };
             } else {
-                displayText += `<br>Proc: - ms`;
+                displayText += `<br>Jit: - Dec: -`;
             }
 
             statsDiv.innerHTML = displayText;

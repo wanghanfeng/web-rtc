@@ -20,7 +20,15 @@ joinBtn.addEventListener('click', async () => {
     if (!roomId) return alert("Please enter a room ID");
 
     try {
-        localStream = await navigator.mediaDevices.getUserMedia({ video: true, audio: true });
+        // Reduced video constraints for lower latency
+        localStream = await navigator.mediaDevices.getUserMedia({ 
+            video: {
+                width: { ideal: 640 },
+                height: { ideal: 480 },
+                frameRate: { ideal: 20, max: 30 }
+            },
+            audio: true 
+        });
         
         joinScreen.style.display = 'none';
         videoGrid.style.display = 'grid';
@@ -28,7 +36,7 @@ joinBtn.addEventListener('click', async () => {
         // Show my video
         const myVideo = document.createElement('video');
         myVideo.muted = true; // Mute my own video
-        addVideoStream(myVideo, localStream);
+        addVideoStream(myVideo, localStream, 'local-video', true);
 
         // Join room
         socket.emit('join-room', roomId, socket.id);
@@ -53,8 +61,8 @@ socket.on('user-disconnected', (userId) => {
         peers[userId].close();
         delete peers[userId];
     }
-    const video = document.getElementById(userId);
-    if (video) video.remove();
+    const wrapper = document.getElementById(userId);
+    if (wrapper) wrapper.remove();
 });
 
 socket.on('offer', async (payload) => {
@@ -84,12 +92,8 @@ socket.on('answer', async (payload) => {
 });
 
 socket.on('ice-candidate', async (payload) => {
-    // payload: { target, candidate }
-    const pc = peers[payload.caller]; // Wait, the payload needs 'caller' to know who sent it
-    // Wait, in server.js: 
-    // socket.on('ice-candidate', (payload) => { io.to(payload.target).emit('ice-candidate', payload); });
-    // So payload received here is exactly what was sent.
-    // I need to include 'caller' in the ice-candidate payload from the sender side.
+    // payload: { target, caller, candidate }
+    const pc = peers[payload.caller];
     
     if (pc && payload.candidate) {
         try {
@@ -120,12 +124,14 @@ function createPeerConnection(targetUserId) {
 
     // Handle remote stream
     pc.ontrack = event => {
-        const existingVideo = document.getElementById(targetUserId);
-        if (existingVideo) return; // Already have video for this user?
+        const existingWrapper = document.getElementById(targetUserId);
+        if (existingWrapper) return; // Already have video for this user?
 
         const video = document.createElement('video');
-        video.id = targetUserId; // Use userId as ID to remove later
-        addVideoStream(video, event.streams[0]);
+        // video.id = targetUserId; // ID is now on the wrapper
+        const { statsDiv } = addVideoStream(video, event.streams[0], targetUserId);
+        
+        startStatsLoop(pc, statsDiv);
     };
 
     return pc;
@@ -145,10 +151,47 @@ async function connectToNewUser(userId, stream) {
     });
 }
 
-function addVideoStream(video, stream) {
+function addVideoStream(video, stream, userId = null, isLocal = false) {
+    const wrapper = document.createElement('div');
+    wrapper.className = 'video-wrapper';
+    if (userId) wrapper.id = userId;
+    
+    const statsDiv = document.createElement('div');
+    statsDiv.className = 'latency-display';
+    statsDiv.innerText = 'Ping: - ms';
+    if (isLocal) statsDiv.style.display = 'none';
+    wrapper.appendChild(statsDiv);
+
     video.srcObject = stream;
     video.addEventListener('loadedmetadata', () => {
         video.play();
     });
-    videoGrid.append(video);
+    wrapper.appendChild(video);
+    videoGrid.append(wrapper);
+    
+    return { wrapper, statsDiv };
+}
+
+function startStatsLoop(pc, statsDiv) {
+    const loopId = setInterval(async () => {
+        if (pc.connectionState === 'closed' || pc.connectionState === 'failed') {
+            clearInterval(loopId);
+            return;
+        }
+        try {
+            const stats = await pc.getStats();
+            let rtt = null;
+            stats.forEach(report => {
+                if (report.type === 'candidate-pair' && report.state === 'succeeded') {
+                    rtt = report.currentRoundTripTime;
+                }
+            });
+            
+            if (rtt !== null) {
+                statsDiv.innerText = `Ping: ${Math.round(rtt * 1000)} ms`;
+            }
+        } catch (e) {
+            console.error("Error getting stats:", e);
+        }
+    }, 1000);
 }

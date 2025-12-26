@@ -1,0 +1,22 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>WebRTC Video Room</title>
+    <link rel="stylesheet" href="style.css">
+    <script src="/socket.io/socket.io.js"></script>
+    <script src="script.js" defer></script>
+</head>
+<body>
+    <div id="join-screen">
+        <h1>WebRTC Video Room</h1>
+        <input type="text" id="room-input" placeholder="Enter Room ID">
+        <button id="join-btn">Join Room</button>
+    </div>
+
+    <div id="video-grid" style="display: none;">
+        <!-- Videos will be added here -->
+    </div>
+</body>
+</html>
